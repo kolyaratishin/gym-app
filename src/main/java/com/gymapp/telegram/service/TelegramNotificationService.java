@@ -1,6 +1,10 @@
 package com.gymapp.telegram.service;
 
+import com.gymapp.audit.ActivityLogger;
+import com.gymapp.audit.AuditEventType;
+import com.gymapp.audit.ErrorLogger;
 import com.gymapp.membership.db.domain.Membership;
+import com.gymapp.membership.db.domain.MembershipType;
 import com.gymapp.membership.service.MembershipService;
 import com.gymapp.telegram.bot.GymTelegramBot;
 import com.gymapp.telegram.db.*;
@@ -11,11 +15,21 @@ import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class TelegramNotificationService {
 
     private static final int EXPIRING_DAYS_BEFORE = 3;
     private static final int LOW_VISITS_THRESHOLD = 2;
+
+    private static final String MEMBERSHIP_CREATED_REFERENCE = "CREATED";
+    private static final String MEMBERSHIP_CREATED_SOURCE =
+            "TelegramNotificationService.sendMembershipCreatedNotification";
+    private static final String MEMBERSHIP_CREATED_SENT =
+            "Надіслано повідомлення про оформлення абонемента";
+    private static final String MEMBERSHIP_CREATED_FAILED =
+            "Не вдалося надіслати повідомлення про оформлення абонемента";
 
     private static final String LOW_VISITS_REFERENCE = "LOW";
     private static final String VISITS_EXHAUSTED_REFERENCE = "ZERO";
@@ -28,6 +42,16 @@ public class TelegramNotificationService {
     private final TelegramNotificationRepository notificationRepository;
     private final GymTelegramBot telegramBot;
 
+    private final ExecutorService membershipNotificationExecutor =
+            Executors.newSingleThreadExecutor(task -> {
+                Thread thread = new Thread(
+                        task,
+                        "telegram-membership-notifications"
+                );
+                thread.setDaemon(true);
+                return thread;
+            });
+
     public TelegramNotificationService(
             MembershipService membershipService,
             TelegramAccountRepository telegramAccountRepository,
@@ -38,6 +62,99 @@ public class TelegramNotificationService {
         this.telegramAccountRepository = telegramAccountRepository;
         this.notificationRepository = notificationRepository;
         this.telegramBot = telegramBot;
+    }
+
+    public void sendMembershipCreatedNotificationAsync(
+            Membership membership,
+            MembershipType membershipType
+    ) {
+        Long membershipId = membership.getId();
+        Long clientId = membership.getClientId();
+
+        // Формуємо повідомлення до передачі у фоновий потік.
+        String message = buildMembershipCreatedMessage(
+                membership,
+                membershipType
+        );
+
+        membershipNotificationExecutor.execute(() -> {
+            String details = "membershipId=" + membershipId
+                    + ", clientId=" + clientId;
+
+            try {
+                if (notificationRepository.exists(
+                        membershipId,
+                        TelegramNotificationType.MEMBERSHIP_CREATED,
+                        MEMBERSHIP_CREATED_REFERENCE
+                )) {
+                    return;
+                }
+
+                Optional<TelegramAccount> account =
+                        telegramAccountRepository.findByClientId(clientId);
+
+                if (account.isEmpty()) {
+                    return;
+                }
+
+                boolean success = telegramBot.sendMessage(
+                        account.get().getTelegramChatId(),
+                        message
+                );
+
+                if (!success) {
+                    throw new IllegalStateException(
+                            MEMBERSHIP_CREATED_FAILED
+                    );
+                }
+
+                saveNotification(
+                        clientId,
+                        membershipId,
+                        TelegramNotificationType.MEMBERSHIP_CREATED,
+                        MEMBERSHIP_CREATED_REFERENCE
+                );
+
+                ActivityLogger.log(
+                        AuditEventType.TELEGRAM_MESSAGE_SENT,
+                        MEMBERSHIP_CREATED_SENT + " | " + details
+                );
+            } catch (Exception e) {
+                ErrorLogger.log(
+                        MEMBERSHIP_CREATED_SOURCE + " | " + details,
+                        e
+                );
+            }
+        });
+    }
+
+    private String buildMembershipCreatedMessage(
+            Membership membership,
+            MembershipType membershipType
+    ) {
+        StringBuilder message = new StringBuilder();
+
+        message.append("✅ Ваш абонемент оформлено!\n\n")
+                .append("🏋️ Абонемент: ")
+                .append(membershipType.getName())
+                .append("\n\n")
+                .append("📅 Початок: ")
+                .append(membership.getStartDate().format(DATE_FORMATTER));
+
+        if (membership.getEndDate() != null) {
+            message.append("\n📅 Діє до: ")
+                    .append(membership.getEndDate().format(DATE_FORMATTER));
+        }
+
+        if (membershipType.isLimitedByVisits()
+                && membership.getRemainingVisits() != null) {
+            message.append("\n🎟 Доступно відвідувань: ")
+                    .append(membership.getRemainingVisits());
+        }
+
+        message.append("\n\n💪 Дякуємо, що тренуєтесь з Plus Fit!");
+
+        return message.toString();
     }
 
     public NotificationResult sendExpiringMembershipNotifications() {
@@ -304,16 +421,25 @@ public class TelegramNotificationService {
             TelegramNotificationType type,
             String referenceValue
     ) {
+        saveNotification(
+                membership.getClientId(),
+                membership.getId(),
+                type,
+                referenceValue
+        );
+    }
+
+    private void saveNotification(
+            Long clientId,
+            Long membershipId,
+            TelegramNotificationType type,
+            String referenceValue
+    ) {
         TelegramNotification notification =
                 new TelegramNotification();
 
-        notification.setClientId(
-                membership.getClientId()
-        );
-
-        notification.setMembershipId(
-                membership.getId()
-        );
+        notification.setClientId(clientId);
+        notification.setMembershipId(membershipId);
 
         notification.setType(type);
 

@@ -2,6 +2,7 @@ package com.gymapp.membership.service;
 
 import com.gymapp.audit.ActivityLogger;
 import com.gymapp.audit.AuditEventType;
+import com.gymapp.audit.ErrorLogger;
 import com.gymapp.db.ConnectionFactory;
 import com.gymapp.membership.db.MembershipRepository;
 import com.gymapp.membership.db.domain.Membership;
@@ -15,11 +16,18 @@ import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.BiConsumer;
 
 public class MembershipService {
 
+    private static final String NOTIFICATION_SOURCE =
+            "MembershipService.notifyMembershipCreated";
+
     private final MembershipRepository membershipRepository;
     private final ConnectionFactory connectionFactory;
+
+    private BiConsumer<Membership, MembershipType> membershipCreatedListener =
+            (membership, type) -> {};
 
     public MembershipService(
             MembershipRepository membershipRepository,
@@ -30,6 +38,12 @@ public class MembershipService {
 
         this.connectionFactory =
                 connectionFactory;
+    }
+
+    public void setMembershipCreatedListener(
+            BiConsumer<Membership, MembershipType> listener
+    ) {
+        this.membershipCreatedListener = listener;
     }
 
     public Optional<Membership> findActiveByClientId(
@@ -64,6 +78,8 @@ public class MembershipService {
                 clientId
         );
 
+        notifyMembershipCreated(membership, membershipType);
+
         return membership;
     }
 
@@ -89,6 +105,8 @@ public class MembershipService {
         logMembershipCreated(
                 clientId
         );
+
+        notifyMembershipCreated(membership, membershipType);
 
         return membership;
     }
@@ -481,6 +499,22 @@ public class MembershipService {
         }
 
         return MembershipStatus.ACTIVE;
+    }
+
+    private void notifyMembershipCreated(
+            Membership membership,
+            MembershipType membershipType
+    ) {
+        try {
+            membershipCreatedListener.accept(membership, membershipType);
+        } catch (Exception e) {
+            ErrorLogger.log(
+                    NOTIFICATION_SOURCE
+                            + " | membershipId=" + membership.getId()
+                            + ", clientId=" + membership.getClientId(),
+                    e
+            );
+        }
     }
 
     private void logMembershipCreated(

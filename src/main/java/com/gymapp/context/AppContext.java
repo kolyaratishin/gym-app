@@ -116,6 +116,14 @@ public class AppContext {
     private static final TelegramNotificationService telegramNotificationService =
             createTelegramNotificationService();
 
+    static {
+        if (telegramNotificationService != null) {
+            membershipService.setMembershipCreatedListener(
+                    telegramNotificationService::sendMembershipCreatedNotificationAsync
+            );
+        }
+    }
+
     private static final TelegramTokenValidator telegramTokenValidator =
             new TelegramTokenValidator();
 

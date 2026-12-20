@@ -22,7 +22,7 @@ public class GymTelegramBot {
     private final TelegramBot bot;
     private final TelegramLinkService telegramLinkService;
 
-    private boolean running;
+    private volatile boolean running;
 
     public GymTelegramBot(
             String token,
